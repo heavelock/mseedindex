@@ -1,3 +1,63 @@
+2025.234: 3.0.8
+	- Limit float point values to single precision to avoid unrealistically
+	high precision values in the output.
+	- Update libmseed to v3.1.7 with fix for invalid time stamps in v2 record
+	blockettes.
+	- Update sqlite to v3.50.4.
+
+2025.160: 3.0.7
+	- Add GitHub workflow to build and publish to PyPI
+	- Update sqlite to v3.50.1.
+
+2025.114: 3.0.6
+	- Update libmseed to v3.1.5.
+
+2024.106: 3.0.5
+	- Change timestamps in JSON output to nanosecond epoch values to retain
+	nanosecond resolution.  Add formatted date-time strings for summary values.
+
+2024.032: 3.0.4
+	- Add WITHOUTURL build variable to disable building with URL support.
+	- Prefer /usr/bin/curl-config over any other curl-config.
+	- Replace setup.py with pyproject.toml for PyPI building hook.
+	- Update extra/fetchIndexInfo.py illustration example.
+	- Update libmseed to v3.1.1.
+
+2023.283:
+	- Update libmseed to v3.0.17.
+	- Update sqlite to v3.43.2.
+	- Fix PostgreSQL synchronization for libmseed API changes.
+	- Update documentation.
+
+2023.188:
+	- Fix the addition of strings in the JSON output.
+
+2023.180:
+	- Re-organize JSON output schema.
+	- Calculate SHA-256 for all read per-file data, include in JSON output.
+	- Add option -snd to skip non-miniSEED, otherwise exit if encountered.
+	- When input is stdin, set "mod time" to 0, do not include in JSON.
+	- Update to libmseed 3.0.15 and embedded yyjson library.
+	- Update to sqlite 3.40.1.
+
+2022.200:
+	- Add -json output option.
+	- Allow reading from stdin when input file is "-".
+	- Fix logic error wth inconsistent record lengths.
+
+2022.172:
+	- Complete porting to libmseed 3.
+	NOTE: Data quality indicators are no longer tracked and have
+	been replaced with version numbers for consistency.
+	No database schema change is needed as the schema already
+	includes fields for both quality and version.
+
+2022.160:
+	- Update libmseed to v3.0.11.
+	- Invert the logic of WITHOUTPOSTGRESQL -> WITHPOSTGRESQL,
+	Default build is without PostgreSQL support and it must be
+	enabled if desired.
+
 2019.122:
 	- Add setup.py to allow pushing a installer package to PyPi.
 
@@ -36,7 +96,7 @@
 
 2017.069: 2.2
 	- Combine SQLite indexes for more efficient use.
-	
+
 2017.068:
 	- Add -sqlitebusyto option to allow changes to the SQLite busy
 	timeout value.

@@ -6,18 +6,18 @@
 
 BIN = mseedindex
 
-SRCS = mseedindex.c md5.c ../sqlite/sqlite3.c
+SRCS = mseedindex.c md5.c sha256.c ../sqlite/sqlite3.c
 OBJS = $(SRCS:.c=.o)
 
 # Required compiler parameters
 EXTRACFLAGS = -I../libmseed -I../sqlite
 EXTRALDFLAGS = -L../libmseed -I../sqlite
 
-ifdef WITHOUTPOSTGRESQL
-EXTRACFLAGS += -DWITHOUTPOSTGRESQL
-LDLIBS = -lmseed
-else
+ifdef WITHPOSTGRESQL
+EXTRACFLAGS += -DWITHPOSTGRESQL
 LDLIBS = -lmseed -lpq
+else
+LDLIBS = -lmseed
 endif
 
 # Specific defines for sqlite3
@@ -26,7 +26,7 @@ endif
 all: $(BIN)
 
 $(BIN): $(OBJS)
-	$(CC) $(CFLAGS) -o ../$@ $(OBJS) $(EXTRALDFLAGS) $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CFLAGS) -o ../$@ $(OBJS) $(EXTRALDFLAGS) $(LDLIBS) $(LDFLAGS)
 
 clean:
 	rm -f $(OBJS) ../$(BIN)
@@ -37,5 +37,5 @@ clean:
 
 install:
 	@echo
-	@echo "No install target, copy the executable and man page as needed"
+	@echo "No install target, copy the executable and documentation as needed"
 	@echo

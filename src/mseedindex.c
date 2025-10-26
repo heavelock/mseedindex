@@ -1,8 +1,10 @@
 /***************************************************************************
- * mseedindex.c - Synchronize Mini-SEED with database schema
+ * mseedindex.c - Synchronize miniSEED with database schema or produce
+ * JSON-formatted index information.
  *
- * Opens user specified file(s), parses the Mini-SEED records and
- * synchronizes a time series summary with a database.
+ * Opens user specified file(s), parses the miniSEED records and
+ * synchronizes a time series summary with a database or output index
+ * information to JSON format.
  *
  * PostgreSQL and SQLite3 are supported as target databases.  When
  * using Postgres the target table is expected to exist.  When using
@@ -35,8 +37,8 @@
  * station      character text
  * location     character text
  * channel      character text
- * quality      character text
- * version      smallint,
+ * quality      character text -- Legacy field replaced by version, unpopulated
+ * version      smallint,      -- Publication version
  * starttime    timestamp with time zone -- Earliest sample time
  * endtime      timestamp with time zone -- Latest sample time
  * samplerate   numeric
@@ -60,8 +62,8 @@
  * station      TEXT
  * location     TEXT
  * channel      TEXT
- * quality      TEXT
- * version      INTEGER
+ * quality      TEXT   -- Legacy field replaced by version, unpopulated
+ * version      INTEGER -- Publication version
  * starttime    TEXT   -- Date-time in format YYYY-MM-DDTHH:MM:SS.ssssss
  * endtime      TEXT   -- Date-time in format YYYY-MM-DDTHH:MM:SS.ssssss
  * samplerate   REAL
@@ -82,8 +84,6 @@
  * code will be 0.
  *
  * Written by Chad Trabant, IRIS Data Management Center.
- *
- * modified 2018.059
  ***************************************************************************/
 
 #define _GNU_SOURCE
@@ -97,13 +97,14 @@
 #include <sys/stat.h>
 #include <time.h>
 
-#ifndef WITHOUTPOSTGRESQL
+#ifdef WITHPOSTGRESQL
 #include <libpq-fe.h>
 #endif
 
 #include <sqlite3.h>
 
 #include <libmseed.h>
+#include <yyjson.h>
 
 #if defined(LMP_WIN)
 #define asprintf internal_asprintf
@@ -111,32 +112,34 @@
 #endif
 
 #include "md5.h"
+#include "sha256.h"
 
-#define VERSION "2.7.1"
+#define VERSION "3.0.8"
 #define PACKAGE "mseedindex"
 
 static flag verbose = 0;
-static double timetol = -1.0;     /* Time tolerance for continuous traces */
-static double sampratetol = -1.0; /* Sample rate tolerance for continuous traces */
+static flag skipnotdata = 0;      /* Used to control skipping of non-miniSEED data */
 static char keeppath = 0;         /* Use originally specified path, do not resolve absolute */
 static flag nosync = 0;           /* Control synchronization with database, 1 = no database */
 static flag noupdate = 0;         /* Control replacement of rows in database, 1 = no updating */
+static int  subindex = 3600;      /* Interval (seconds) to create sub-index entries for a section */
 
 static char *table = "tsindex";
-static char *pghost = 0;
-static char *sqlitefile = 0;
+static char *pghost = NULL;
+static char *sqlitefile = NULL;
+static char *jsonfile = NULL;
 static unsigned long int sqlitebusyto = 10000;
 
 static char *dbport = "5432";
 static char *dbname = "timeseries";
 static char *dbuser = "timeseries";
-static char *dbpass = 0;
+static char *dbpass = NULL;
 
 static flag dbconntrace = 0; /* Trace database interactions, for debugging */
 
 struct timeindex
 {
-  hptime_t time;
+  nstime_t time;
   int64_t byteoffset;
   struct timeindex *next;
 };
@@ -145,14 +148,17 @@ struct sectiondetails
 {
   int64_t startoffset;
   int64_t endoffset;
-  hptime_t earliest;
-  hptime_t latest;
+  nstime_t earliest;
+  nstime_t latest;
+  int format;
   time_t updated;
   md5_state_t digeststate;
   char digeststr[33];
+  double nomsamprate;
+  int nomsamprate_mismatch;
   int timeorderrecords;
   struct timeindex *tindex;
-  MSTraceList *spans;
+  MS3TraceList *spans;
 };
 
 struct filelink
@@ -160,15 +166,26 @@ struct filelink
   char *filename;
   time_t filemodtime;
   time_t scantime;
-  MSTraceGroup *mstg;
+  nstime_t earliest;
+  nstime_t latest;
+  struct sha256_buff sha256state;
+  char sha256str[65];
+  int localpath;
+  MS3TraceList *mstl;
   struct filelink *next;
 };
 
-struct filelink *filelist = 0;
-struct filelink *filelisttail = 0;
+struct filelink *filelist = NULL;
+struct filelink *filelisttail = NULL;
 
-struct timeindex *AddTimeIndex (struct timeindex **tindex, hptime_t time, int64_t byteoffset);
-#ifndef WITHOUTPOSTGRESQL
+static double timetol = -1.0;     /* Time tolerance for continuous traces */
+static double sampratetol = -1.0; /* Sample rate tolerance for continuous traces */
+static MS3Tolerance tolerance = { .time = NULL, .samprate = NULL };
+double timetol_callback (const MS3Record *msr) { (void) msr; return timetol; }
+double samprate_callback (const MS3Record *msr) { (void) msr; return sampratetol; }
+
+struct timeindex *AddTimeIndex (struct timeindex **tindex, nstime_t time, int64_t byteoffset);
+#ifdef WITHPOSTGRESQL
 static int SyncPostgres (void);
 static int SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp);
 static PGresult *PQuery (PGconn *pgdb, const char *format, ...);
@@ -178,7 +195,8 @@ static int SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp);
 static int SQLiteExec (sqlite3 *dbconn, int (*callback) (void *, int, char **, char **),
                        void *callbackdata, char **errmsg, const char *format, ...);
 static int SQLitePrepare (sqlite3 *dbconn, sqlite3_stmt **statement, const char *format, ...);
-void Local_mst_printtracelist (MSTraceGroup *mstg, flag timeformat);
+static int OutputJSON (const char *filename);
+static void local_mstl_printtracelist (MS3TraceList *mstl, flag timeformat);
 static int ProcessParam (int argcount, char **argvec);
 static char *GetOptValue (int argcount, char **argvec, int argopt);
 static int AddFile (char *filename);
@@ -192,18 +210,19 @@ main (int argc, char **argv)
 {
   struct sectiondetails *sd = NULL;
   struct filelink *flp = NULL;
-  MSRecord *msr = NULL;
-  MSTrace *mst = NULL;
-  MSTrace *cmst = NULL;
-  hptime_t endtime = HPTERROR;
-  hptime_t nextindex = HPTERROR;
-  hptime_t prevstarttime = HPTERROR;
-  char *leapsecondfile = NULL;
+  MS3Record *msr = NULL;
+  MS3TraceID *newsecid = NULL;
+  MS3TraceID *secid = NULL;
+  MS3FileParam *msfp = NULL;
+  uint32_t flags = 0;
+  nstime_t endtime = NSTERROR;
+  nstime_t nextindex = NSTERROR;
+  nstime_t prevstarttime = NSTERROR;
   int retcode = MS_NOERROR;
   struct stat st;
 
-  off_t filepos = 0;
-  off_t prevfilepos = 0;
+  int64_t filepos = 0;
+  int64_t nextfilepos = 0;
 
   /* Set default error message prefix */
   ms_loginit (NULL, NULL, NULL, "ERROR: ");
@@ -218,16 +237,13 @@ main (int argc, char **argv)
       return 1;
 
   /* Read leap second list file if env. var. LIBMSEED_LEAPSECOND_FILE is set */
-  if ((leapsecondfile = getenv ("LIBMSEED_LEAPSECOND_FILE")))
-  {
-    if (strcmp (leapsecondfile, "NONE"))
-      ms_readleapsecondfile (leapsecondfile);
-  }
-  else
-  {
-    ms_log (1, "Warning: No leap second file specified with LIBMSEED_LEAPSECOND_FILE\n");
-    ms_log (1, "  This is highly recommended, see man page for details.\n");
-  }
+  ms_readleapseconds ("LIBMSEED_LEAPSECOND_FILE");
+
+  /* Enable parsing of byte range from files, and skipping of non-miniSEED */
+  flags |= MSF_PNAMERANGE;
+
+  if (skipnotdata)
+    flags |= MSF_SKIPNOTDATA;
 
   /* Read files and accumulate indexing details */
   flp = filelist;
@@ -236,45 +252,44 @@ main (int argc, char **argv)
     if (verbose >= 1)
       ms_log (1, "Processing: %s\n", flp->filename);
 
-    if ((flp->mstg = mst_initgroup (flp->mstg)) == NULL)
+    if ((flp->mstl = mstl3_init (flp->mstl)) == NULL)
     {
-      ms_log (2, "Could not allocate MSTraceGroup, out of memory?\n");
+      ms_log (2, "Could not allocate trace list, out of memory?\n");
       exit (1);
     }
 
-    if (stat (flp->filename, &st))
-    {
-      ms_log (2, "Could not stat %s: %s\n", flp->filename, strerror (errno));
-      exit (1);
-    }
-
-    flp->filemodtime = st.st_mtime;
     flp->scantime = time (NULL);
-    cmst = NULL;
-    prevfilepos = 0;
-    prevstarttime = HPTERROR;
+    flp->filemodtime = 0;
 
-    /* Read records from the input file */
-    while ((retcode = ms_readmsr (&msr, flp->filename, -1, &filepos,
-                                  NULL, 1, 0, verbose - 2)) == MS_NOERROR)
+    if (flp->localpath)
     {
-      mst = NULL;
-      endtime = msr_endtime (msr);
-
-      /* Test if this record matches the current MSTrace */
-      if (cmst)
+      if (stat (flp->filename, &st))
       {
-        mst = mst_findmatch (cmst, msr->dataquality, msr->network, msr->station,
-                             msr->location, msr->channel);
+        ms_log (2, "Could not stat %s: %s\n", flp->filename, strerror (errno));
+        exit (1);
       }
 
-      /* Update details of current MSTrace if current record matches and is next in the file */
-      if (mst == cmst && filepos == (prevfilepos + msr->reclen))
-      {
-        if (msr->samplecnt > 0)
-          mst_addmsr (cmst, msr, 1);
+      flp->filemodtime = st.st_mtime;
+    }
 
-        sd = (struct sectiondetails *)cmst->prvtptr;
+    secid = NULL;
+    nextfilepos = 0;
+    prevstarttime = NSTERROR;
+
+    /* Read records from the input file */
+    while ((retcode = ms3_readmsr_r (&msfp, &msr, flp->filename,
+                                   flags, verbose - 2)) == MS_NOERROR)
+    {
+      filepos = msfp->streampos - msr->reclen;
+      endtime = msr3_endtime (msr);
+
+      /* Update details of current section if record matches ID, version and is next in the file */
+      if (secid &&
+          strcmp (secid->sid, msr->sid) == 0 &&
+          secid->pubversion == msr->pubversion &&
+          filepos == nextfilepos)
+      {
+        sd = (struct sectiondetails *)secid->prvtptr;
         sd->endoffset = filepos + msr->reclen - 1;
 
         /* Maintain earliest and latest time stamps */
@@ -283,11 +298,20 @@ main (int argc, char **argv)
         if (endtime > sd->latest)
           sd->latest = endtime;
 
+        /* Track nominal sample rate mismatch */
+        if (!sd->nomsamprate_mismatch &&
+            !MS_ISRATETOLERABLE (sd->nomsamprate, msr->samprate) )
+          sd->nomsamprate_mismatch = 1;
+
+        /* Track format version, unset if mixed versions */
+        if (sd->format && sd->format != msr->formatversion)
+          sd->format = 0;
+
         /* Unset time order record indicator if not in time order */
         if (msr->starttime <= prevstarttime)
           sd->timeorderrecords = 0;
 
-        /* Add time index if record crosses over the next index time and set next index for 1 hour later.
+        /* Add time index if record crosses over the next index time and set next index.
          * The time index will always be increasing in both time and offset. */
         if (endtime > nextindex)
         {
@@ -297,37 +321,50 @@ main (int argc, char **argv)
           }
 
           while (nextindex < endtime)
-            nextindex += MS_EPOCH2HPTIME (3600);
+            nextindex += MS_EPOCH2NSTIME (subindex);
         }
 
         /* Add coverage to span list if sample rate is non-zero */
         if (msr->samprate)
         {
-          if (!mstl_addmsr (sd->spans, msr, 1, 1, timetol, sampratetol))
+          if (!mstl3_addmsr (sd->spans, msr, 1, 1, flags, &tolerance))
           {
-            ms_log (2, "Could not add MSRecord to span list, out of memory?\n");
+            ms_log (2, "Could not add record to span list, out of memory?\n");
             exit (1);
           }
         }
 
         md5_append (&(sd->digeststate), (const md5_byte_t *)msr->record, msr->reclen);
+
+        sha256_update (&(flp->sha256state), msr->record, msr->reclen);
       }
-      /* Otherwise create a new MSTrace */
+      /* Otherwise create a new section ID */
       else
       {
-        /* Create & populate new current MSTrace and add it to the file MSTraceGroup */
-        cmst = mst_init (NULL);
-        mst_addtracetogroup (flp->mstg, cmst);
+        /* Create & populate new ID and add it to the list */
+        if (!(newsecid = calloc (1, sizeof (MS3TraceID))))
+        {
+          ms_log (2, "Cannot allocate new ID\n");
+          return 1;
+        }
 
-        strncpy (cmst->network, msr->network, sizeof (cmst->network));
-        strncpy (cmst->station, msr->station, sizeof (cmst->station));
-        strncpy (cmst->location, msr->location, sizeof (cmst->location));
-        strncpy (cmst->channel, msr->channel, sizeof (cmst->channel));
-        cmst->dataquality = msr->dataquality;
-        cmst->starttime = msr->starttime;
-        cmst->endtime = endtime;
-        cmst->samprate = msr->samprate;
-        cmst->samplecnt = msr->samplecnt;
+        /* Add new ID to end of list */
+        if (flp->mstl->traces.next[0] == NULL)
+        {
+          flp->mstl->traces.next[0] = newsecid;
+        }
+        else
+        {
+          secid->next[0] = newsecid;
+        }
+
+        secid = newsecid;
+        flp->mstl->numtraceids++;
+
+        strncpy (secid->sid, msr->sid, sizeof (secid->sid));
+        secid->pubversion = msr->pubversion;
+        secid->earliest = msr->starttime;
+        secid->latest = endtime;
 
         if (!(sd = calloc (1, sizeof (struct sectiondetails))))
         {
@@ -335,39 +372,42 @@ main (int argc, char **argv)
           return 1;
         }
 
-        cmst->prvtptr = sd;
+        secid->prvtptr = sd;
 
         sd->startoffset = filepos;
         sd->endoffset = filepos + msr->reclen - 1;
         sd->earliest = msr->starttime;
         sd->latest = endtime;
-        sd->updated = flp->filemodtime;
+        sd->format = msr->formatversion;
+        sd->updated = flp->filemodtime; /* Set section update time to file modification time */
+        sd->nomsamprate = msr->samprate;
+        sd->nomsamprate_mismatch = 0;
         sd->timeorderrecords = 1; /* By default records are assumed to be in order */
 
-        /* Initialize time index with first entry and set next index for 1 hour later */
+        /* Initialize time index with first entry and set next index time */
         if (AddTimeIndex (&sd->tindex, msr->starttime, filepos) == NULL)
         {
           ms_log (2, "Could not add first time index entry with AddTimeIndex, out of memory?\n");
           exit (1);
         }
 
-        nextindex = cmst->starttime + MS_EPOCH2HPTIME (3600);
+        nextindex = secid->earliest + MS_EPOCH2NSTIME (subindex);
         while (nextindex < endtime)
-          nextindex += MS_EPOCH2HPTIME (3600);
+          nextindex += MS_EPOCH2NSTIME (subindex);
 
-        /* Initialize MSTraceList time span list and populate */
-        if ((sd->spans = mstl_init (NULL)) == NULL)
+        /* Initialize trace list time span list and populate */
+        if ((sd->spans = mstl3_init (NULL)) == NULL)
         {
-          ms_log (2, "Could not allocate MSTraceList, out of memory?\n");
+          ms_log (2, "Could not allocate trace list, out of memory?\n");
           exit (1);
         }
 
         /* Add coverage to span list if sample rate is non-zero */
         if (msr->samprate)
         {
-          if (!mstl_addmsr (sd->spans, msr, 1, 1, timetol, sampratetol))
+          if (!mstl3_addmsr (sd->spans, msr, 1, 1, flags, &tolerance))
           {
-            ms_log (2, "Could not add MSRecord to span list, out of memory?\n");
+            ms_log (2, "Could not add record to span list, out of memory?\n");
             exit (1);
           }
         }
@@ -376,9 +416,11 @@ main (int argc, char **argv)
         memset (&(sd->digeststate), 0, sizeof (md5_state_t));
         md5_init (&(sd->digeststate));
         md5_append (&(sd->digeststate), (const md5_byte_t *)msr->record, msr->reclen);
+
+        sha256_update (&(flp->sha256state), msr->record, msr->reclen);
       }
 
-      prevfilepos = filepos;
+      nextfilepos = filepos + msr->reclen;
       prevstarttime = msr->starttime;
     } /* Done reading records */
 
@@ -386,27 +428,60 @@ main (int argc, char **argv)
     if (retcode != MS_ENDOFFILE)
     {
       ms_log (2, "Cannot read %s: %s\n", flp->filename, ms_errorstr (retcode));
-      ms_readmsr (&msr, NULL, 0, NULL, NULL, 0, 0, 0);
+      ms3_readmsr_r (&msfp, &msr, NULL, 0, 0);
       exit (1);
     }
 
     /* Make sure everything is cleaned up */
-    ms_readmsr (&msr, NULL, 0, NULL, NULL, 0, 0, 0);
+    ms3_readmsr_r (&msfp, &msr, NULL, 0, 0);
 
     /* Print sections for verbose output */
     if (verbose >= 2)
     {
       ms_log (1, "Section list to synchronize for %s\n", flp->filename);
-      Local_mst_printtracelist (flp->mstg, 1);
+      local_mstl_printtracelist (flp->mstl, 1);
     }
 
     flp = flp->next;
   } /* End of looping over file list for reading */
 
+  /* Create all MD5 and SHA-256 digest strings and track file extents */
+  flp = filelist;
+  while (flp)
+  {
+    md5_byte_t digest[16];
+
+    secid = filelist->mstl->traces.next[0];
+    while (secid)
+    {
+      if ((sd = (struct sectiondetails *)secid->prvtptr))
+      {
+        /* Calculate section-level MD5 digest and create string representation */
+        md5_finish (&(sd->digeststate), digest);
+        for (int idx = 0; idx < 16; idx++)
+          sprintf (sd->digeststr + (idx * 2), "%02x", digest[idx]);
+
+        /* Determine earliest and latest times for the file */
+        if (flp->earliest == NSTERROR || flp->earliest > sd->earliest)
+          flp->earliest = sd->earliest;
+        if (flp->latest == NSTERROR || flp->latest < sd->latest)
+          flp->latest = sd->latest;
+      }
+
+      secid = secid->next[0];
+    }
+
+    /* Calculate file-level SHA-256 and create string representation */
+    sha256_finalize (&(flp->sha256state));
+    sha256_read_hex (&(flp->sha256state), flp->sha256str);
+
+    flp = flp->next;
+  }
+
   /* Synchronize details with database */
   if (!nosync)
   {
-#ifndef WITHOUTPOSTGRESQL
+#ifdef WITHPOSTGRESQL
     if (pghost && SyncPostgres ())
     {
       ms_log (2, "Error synchronizing with Postgres\n");
@@ -421,6 +496,12 @@ main (int argc, char **argv)
     }
   }
 
+  if (jsonfile && OutputJSON (jsonfile))
+  {
+    ms_log (2, "Error writing JSON to %s\n", jsonfile);
+    exit (1);
+  }
+
   return 0;
 } /* End of main() */
 
@@ -432,7 +513,7 @@ main (int argc, char **argv)
  * Returns a pointer to the new timeindex on success and NULL on error.
  ***************************************************************************/
 struct timeindex *
-AddTimeIndex (struct timeindex **tindex, hptime_t time, int64_t byteoffset)
+AddTimeIndex (struct timeindex **tindex, nstime_t time, int64_t byteoffset)
 {
   struct timeindex *findex;
   struct timeindex *nindex;
@@ -471,7 +552,7 @@ AddTimeIndex (struct timeindex **tindex, hptime_t time, int64_t byteoffset)
   return nindex;
 } /* End of AddTimeIndex */
 
-#ifndef WITHOUTPOSTGRESQL
+#ifdef WITHPOSTGRESQL
 /***************************************************************************
  * SyncPostgres():
  *
@@ -593,7 +674,7 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
   PGresult *matchresult = NULL;
   int matchcount = 0;
   struct sectiondetails *sd;
-  MSTrace *mst = NULL;
+  MS3TraceID *secid = NULL;
   int64_t bytecount;
   char earliest[64];
   char latest[64];
@@ -611,10 +692,6 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
   char *vp;
   char *ep = NULL;
   double version = -1.0;
-  md5_byte_t digest[16];
-
-  hptime_t fileearliest = HPTERROR;
-  hptime_t filelatest = HPTERROR;
 
   if (!flp)
     return -1;
@@ -639,28 +716,7 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
       ms_log (1, "Parsed version %g from %s\n", version, flp->filename);
   }
 
-  /* Loop through trace list, create MD5 digest strings and track file extents */
-  mst = flp->mstg->traces;
-  while (mst)
-  {
-    if ((sd = (struct sectiondetails *)mst->prvtptr))
-    {
-      /* Calculate MD5 digest and create string representation */
-      md5_finish (&(sd->digeststate), digest);
-      for (idx = 0; idx < 16; idx++)
-        sprintf (sd->digeststr + (idx * 2), "%02x", digest[idx]);
-
-      /* Determine earliest and latest times for the file */
-      if (fileearliest == HPTERROR || fileearliest > sd->earliest)
-        fileearliest = sd->earliest;
-      if (filelatest == HPTERROR || filelatest < sd->latest)
-        filelatest = sd->latest;
-    }
-
-    mst = mst->next;
-  }
-
-  if (fileearliest == HPTERROR || filelatest == HPTERROR)
+  if (flp->earliest == NSTERROR || flp->latest == NSTERROR)
   {
     ms_log (2, "No time extents found for %s\n", flp->filename);
     return -1;
@@ -680,20 +736,20 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
                       " AND starttime <= to_timestamp(%.6f) + interval '1 day'"
                       " AND endtime >= to_timestamp(%.6f) - interval '1 day'",
                        baselength, flp->filename,
-                       (double)MS_HPTIME2EPOCH (filelatest),
-                       (double)MS_HPTIME2EPOCH (fileearliest));
+                       (double)MS_NSTIME2EPOCH (flp->latest),
+                       (double)MS_NSTIME2EPOCH (flp->earliest));
       else
         rv = asprintf (&filewhere,
                        "filename='%s'"
                        " AND starttime <= to_timestamp(%.6f) + interval '1 day'"
                        " AND endtime >= to_timestamp(%.6f) - interval '1 day'",
                        flp->filename,
-                       (double)MS_HPTIME2EPOCH (filelatest),
-                       (double)MS_HPTIME2EPOCH (fileearliest));
+                       (double)MS_NSTIME2EPOCH (flp->latest),
+                       (double)MS_NSTIME2EPOCH (flp->earliest));
 
       if (rv <= 0 || !filewhere)
       {
-        ms_log (2, "Cannot allocate memory for WHERE filename clause\n", flp->filename);
+        ms_log (2, "Cannot allocate memory for WHERE filename clause (%s)\n", flp->filename);
         return -1;
       }
 
@@ -701,7 +757,7 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
         ms_log (1, "Searching for rows matching '%s'\n", flp->filename);
 
       matchresult = PQuery (dbconn,
-                            "SELECT network,station,location,channel,quality,hash,extract (epoch from updated) "
+                            "SELECT network,station,location,channel,version,hash,extract (epoch from updated) "
                             "FROM %s "
                             "WHERE %s",
                             table, filewhere);
@@ -721,31 +777,44 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
         ms_log (1, "Found %d matching rows\n", matchcount);
 
       /* Retain previous updated value if hash is the same by searching
-         for matching values (hash,NSLCQ) and storing previous update time. */
+         for matching values (hash,NSLCV) and storing previous update time. */
       if (matchcount > 0)
       {
-        /* Fields: 0=network,1=station,2=location,3=channel,4=quality,5=hash,6=updated */
+        /* Fields: 0=network,1=station,2=location,3=channel,4=version,5=hash,6=updated */
         for (idx = 0; idx < matchcount; idx++)
         {
-          mst = flp->mstg->traces;
-          while (mst)
+          secid = flp->mstl->traces.next[0];
+          while (secid)
           {
-            if ((sd = (struct sectiondetails *)mst->prvtptr))
+            if ((sd = (struct sectiondetails *)secid->prvtptr))
             {
-              char *qp = PQgetvalue (matchresult, idx, 4);
+              char *pvp = PQgetvalue (matchresult, idx, 4); /* Pointer to a int16_t, aka smallint */
+              char network[11];
+              char station[11];
+              char location[11];
+              char channel[11];
+
+              /* Parse NSLC components from source ID */
+              if (ms_sid2nslc_n (secid->sid, network, sizeof (network), station, sizeof (station),
+                                 location, sizeof (location), channel, sizeof (channel)))
+              {
+                if (filewhere)
+                  free (filewhere);
+                return -1;
+              }
 
               if (!strcmp (sd->digeststr, PQgetvalue (matchresult, idx, 5)))
-                if (mst->dataquality == *qp)
-                  if (!strcmp (mst->channel, PQgetvalue (matchresult, idx, 3)))
-                    if (!strcmp (mst->location, PQgetvalue (matchresult, idx, 2)))
-                      if (!strcmp (mst->station, PQgetvalue (matchresult, idx, 1)))
-                        if (!strcmp (mst->network, PQgetvalue (matchresult, idx, 0)))
+                if (secid->pubversion == *pvp)
+                  if (!strcmp (channel, PQgetvalue (matchresult, idx, 3)))
+                    if (!strcmp (location, PQgetvalue (matchresult, idx, 2)))
+                      if (!strcmp (station, PQgetvalue (matchresult, idx, 1)))
+                        if (!strcmp (network, PQgetvalue (matchresult, idx, 0)))
                         {
                           sd->updated = strtoll (PQgetvalue (matchresult, idx, 6), NULL, 10);
                         }
             }
 
-            mst = mst->next;
+            secid = secid->next[0];
           }
         }
       }
@@ -785,16 +854,28 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
   }
 
   /* Loop through trace list, synchronizing with database */
-  mst = flp->mstg->traces;
-  while (mst)
+  secid = flp->mstl->traces.next[0];
+  while (secid)
   {
-    sd = (struct sectiondetails *)mst->prvtptr;
+    char secnetwork[11];
+    char secstation[11];
+    char seclocation[11];
+    char secchannel[11];
+
+    /* Parse NSLC components from source ID */
+    if (ms_sid2nslc_n (secid->sid, secnetwork, sizeof (secnetwork), secstation, sizeof (secstation),
+                       seclocation, sizeof (seclocation), secchannel, sizeof (secchannel)))
+    {
+      return -1;
+    }
+
+    sd = (struct sectiondetails *)secid->prvtptr;
 
     bytecount = sd->endoffset - sd->startoffset + 1;
 
     /* Create earliest and latest epoch time strings, rounding to microseconds */
-    snprintf (earliest, sizeof (earliest), "%.6f", (double)MS_HPTIME2EPOCH (sd->earliest));
-    snprintf (latest, sizeof (latest), "%.6f", (double)MS_HPTIME2EPOCH (sd->latest));
+    snprintf (earliest, sizeof (earliest), "%.6f", (double)MS_NSTIME2EPOCH (sd->earliest));
+    snprintf (latest, sizeof (latest), "%.6f", (double)MS_NSTIME2EPOCH (sd->latest));
 
     /* If time index includes the earliest data first create the time index key-value hstore:
      * 'time1=>offset1,time2=>offset2,time3=>offset3,...,latest=>[0|1]'
@@ -807,7 +888,7 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
       while (tindex)
       {
         snprintf (tmpstring, sizeof (tmpstring), "\"%.6f\"=>\"%lld\"",
-                  (double)MS_HPTIME2EPOCH (tindex->time),
+                  (double)MS_NSTIME2EPOCH (tindex->time),
                   (long long int)tindex->byteoffset);
 
         if (AddToString (&indexstr, tmpstring, ",", 0, 8388608))
@@ -837,7 +918,7 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
 
         if (rv <= 0 || !timeindexstr)
         {
-          ms_log (2, "Cannot allocate memory for final time index string\n", flp->filename);
+          ms_log (2, "Cannot allocate memory for final time index string (%s)\n", flp->filename);
           return -1;
         }
 
@@ -848,20 +929,12 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
     /* Create the time spans and rates arrays for spans */
     if (sd->spans)
     {
-      MSTraceID *id;
-      MSTraceSeg *seg;
+      MS3TraceID *id;
+      MS3TraceSeg *seg;
       char *spansstr = NULL;
       char *ratesstr = NULL;
-      int ratemismatches = 0;
 
-      if (sd->spans->traces && sd->spans->numtraces != 1)
-      {
-        ms_log (2, "Span list contains more than 1 trace ID for %s.%s.%s.%s, something is seriously wrong!\n",
-                mst->network, mst->station, mst->location, mst->channel);
-        return -1;
-      }
-
-      id = sd->spans->traces;
+      id = sd->spans->traces.next[0];
       while (id)
       {
         /* Create the time spans array:
@@ -871,8 +944,8 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
         {
           /* Create number range value entry in array, rounding epoch times to microseconds */
           snprintf (tmpstring, sizeof (tmpstring), "numrange(%.6f,%.6f,'[]')",
-                    (double)MS_HPTIME2EPOCH (seg->starttime),
-                    (double)MS_HPTIME2EPOCH (seg->endtime));
+                    (double)MS_NSTIME2EPOCH (seg->starttime),
+                    (double)MS_NSTIME2EPOCH (seg->endtime));
 
           if (AddToString (&spansstr, tmpstring, ",", 0, 8388608))
           {
@@ -880,18 +953,12 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
             return -1;
           }
 
-          /* Track if segment rate is in tolerance with trace/row rate */
-          if (!MS_ISRATETOLERABLE (seg->samprate, mst->samprate))
-          {
-            ratemismatches += 1;
-          }
-
           seg = seg->next;
         }
 
         /* Create the time rates array if there are rate mismatches:
            'rate1,rate2,rate3,...' */
-        if (ratemismatches > 0)
+        if (sd->nomsamprate_mismatch)
         {
           seg = id->first;
           while (seg)
@@ -908,7 +975,7 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
           }
         }
 
-        id = id->next;
+        id = id->next[0];
       }
 
       /* Add Array declaration to timespans for the database */
@@ -918,7 +985,7 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
 
         if (rv <= 0 || !timespansstr)
         {
-          ms_log (2, "Cannot allocate memory for final time spans string\n", flp->filename);
+          ms_log (2, "Cannot allocate memory for final time spans string (%s)\n", flp->filename);
           return -1;
         }
 
@@ -932,7 +999,7 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
 
         if (rv <= 0 || !timeratesstr)
         {
-          ms_log (2, "Cannot allocate memory for final time rates string\n", flp->filename);
+          ms_log (2, "Cannot allocate memory for final time rates string (%s)\n", flp->filename);
           return -1;
         }
 
@@ -945,23 +1012,23 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
       /* Insert new row */
       result = PQuery (dbconn,
                        "INSERT INTO %s "
-                       "(network,station,location,channel,quality,starttime,endtime,samplerate,"
+                       "(network,station,location,channel,version,starttime,endtime,samplerate,"
                        "filename,byteoffset,bytes,hash,"
                        "timeindex,timespans,timerates,format,"
                        "filemodtime,updated,scanned) "
                        "VALUES "
-                       "('%s','%s','%s','%s','%c',to_timestamp(%s),to_timestamp(%s),%.6g,"
+                       "('%s','%s','%s','%s',%d,to_timestamp(%s),to_timestamp(%s),%.6g,"
                        "'%s',%lld,%lld,'%s',"
                        "%s,%s,%s,%s,"
                        "to_timestamp(%lld),to_timestamp(%lld),to_timestamp(%lld))",
                        table,
-                       mst->network,
-                       mst->station,
-                       mst->location,
-                       mst->channel,
-                       mst->dataquality,
+                       secnetwork,
+                       secstation,
+                       seclocation,
+                       secchannel,
+                       secid->pubversion,
                        earliest, latest,
-                       mst->samprate, flp->filename, sd->startoffset, bytecount, sd->digeststr,
+                       sd->nomsamprate, flp->filename, sd->startoffset, bytecount, sd->digeststr,
                        (timeindexstr) ? timeindexstr : "NULL",
                        (timespansstr) ? timespansstr : "NULL",
                        (timeratesstr) ? timeratesstr : "NULL",
@@ -980,9 +1047,9 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
     /* Print trace line when verbose >=2 or when verbose and not sync'ing */
     if (verbose >= 2 || (verbose && nosync))
     {
-      ms_log (0, "%s|%s|%s|%s|%c|%s|%s|%.10g|%s|%lld|%lld|%s|%lld|%lld\n",
-              mst->network, mst->station, mst->location, mst->channel, mst->dataquality,
-              earliest, latest, mst->samprate, flp->filename,
+      ms_log (0, "%s|%s|%s|%s|%d|%s|%s|%.10g|%s|%lld|%lld|%s|%lld|%lld\n",
+              secnetwork, secstation, seclocation, secchannel, secid->pubversion,
+              earliest, latest, sd->nomsamprate, flp->filename,
               sd->startoffset, bytecount, sd->digeststr,
               (long long int)sd->updated, (long long int)flp->scantime);
       printf (" TINDEX: '%s'\n", (timeindexstr)?timeindexstr:"");
@@ -1006,7 +1073,7 @@ SyncPostgresFileSeries (PGconn *dbconn, struct filelink *flp)
       timeratesstr = NULL;
     }
 
-    mst = mst->next;
+    secid = secid->next[0];
   }
 
   /* End the transaction */
@@ -1219,7 +1286,7 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
 {
   sqlite3_stmt *statement = NULL;
   struct sectiondetails *sd;
-  MSTrace *mst = NULL;
+  MS3TraceID *secid = NULL;
   int64_t bytecount;
   char earliest[64];
   char latest[64];
@@ -1239,10 +1306,6 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
   char *vp;
   char *ep = NULL;
   double version = -1.0;
-  md5_byte_t digest[16];
-
-  hptime_t fileearliest = HPTERROR;
-  hptime_t filelatest = HPTERROR;
 
   if (!flp)
     return -1;
@@ -1267,28 +1330,7 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
       ms_log (1, "Parsed version %g from %s\n", version, flp->filename);
   }
 
-  /* Loop through trace list, create MD5 digest strings and track file extents */
-  mst = flp->mstg->traces;
-  while (mst)
-  {
-    if ((sd = (struct sectiondetails *)mst->prvtptr))
-    {
-      /* Calculate MD5 digest and create string representation */
-      md5_finish (&(sd->digeststate), digest);
-      for (idx = 0; idx < 16; idx++)
-        sprintf (sd->digeststr + (idx * 2), "%02x", digest[idx]);
-
-      /* Determine earliest and latest times for the file */
-      if (fileearliest == HPTERROR || fileearliest > sd->earliest)
-        fileearliest = sd->earliest;
-      if (filelatest == HPTERROR || filelatest < sd->latest)
-        filelatest = sd->latest;
-    }
-
-    mst = mst->next;
-  }
-
-  if (fileearliest == HPTERROR || filelatest == HPTERROR)
+  if (flp->earliest == NSTERROR || flp->latest == NSTERROR)
   {
     ms_log (2, "No time extents found for %s\n", flp->filename);
     return -1;
@@ -1298,8 +1340,8 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
   if (dbconn)
   {
     /* Create time strings for earliest and latest times for the file */
-    if (!ms_hptime2isotimestr (fileearliest, earliest, 1) ||
-        !ms_hptime2isotimestr (filelatest, latest, 1))
+    if (!ms_nstime2timestr_n (flp->earliest, earliest, sizeof (earliest), ISOMONTHDAY, NANO_MICRO_NONE) ||
+        !ms_nstime2timestr_n (flp->latest, latest, sizeof (latest), ISOMONTHDAY, NANO_MICRO_NONE))
     {
       ms_log (2, "Cannot create earliest/latest time strings for %s\n", flp->filename);
       return -1;
@@ -1325,7 +1367,7 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
 
       if (rv <= 0 || !filewhere)
       {
-        ms_log (2, "Cannot allocate memory for WHERE filename clause\n", flp->filename);
+        ms_log (2, "Cannot allocate memory for WHERE filename clause (%s)\n", flp->filename);
         return -1;
       }
 
@@ -1333,7 +1375,7 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
         ms_log (1, "Searching for rows matching '%s'\n", flp->filename);
 
       rv = SQLitePrepare (dbconn, &statement,
-                          "SELECT network,station,location,channel,quality,hash,updated "
+                          "SELECT network,station,location,channel,version,hash,updated "
                           "FROM %s "
                           "WHERE %s",
                           table, filewhere);
@@ -1346,44 +1388,56 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
       }
 
       /* Retain previous updated value if hash is the same by searching
-         for matching values (hash,NSLCQ) and storing previous update time. */
+         for matching values (hash,NSLCV) and storing previous update time. */
       matchcount = 0;
       while ((rv = sqlite3_step (statement)) == SQLITE_ROW)
       {
         matchcount++;
 
-        /* Fields: 0=network,1=station,2=location,3=channel,4=quality,5=hash,6=updated */
+        /* Fields: 0=network,1=station,2=location,3=channel,4=version,5=hash,6=updated */
         for (idx = 0; idx < matchcount; idx++)
         {
-          mst = flp->mstg->traces;
-          while (mst)
+          secid = flp->mstl->traces.next[0];
+          while (secid)
           {
-            if ((sd = (struct sectiondetails *)mst->prvtptr))
+            if ((sd = (struct sectiondetails *)secid->prvtptr))
             {
-              const unsigned char *qp = sqlite3_column_text (statement, 4);
-              hptime_t hpupdated;
+              nstime_t hpupdated;
+              char network[11];
+              char station[11];
+              char location[11];
+              char channel[11];
+
+              /* Parse NSLC components from source ID */
+              if (ms_sid2nslc_n (secid->sid, network, sizeof (network), station, sizeof (station),
+                                 location, sizeof (location), channel, sizeof (channel)))
+              {
+                if (filewhere)
+                  free (filewhere);
+                return -1;
+              }
 
               if (!strcmp (sd->digeststr, (char *)sqlite3_column_text (statement, 5)))
-                if (mst->dataquality == *qp)
-                  if (!strcmp (mst->channel, (char *)sqlite3_column_text (statement, 3)))
-                    if (!strcmp (mst->location, (char *)sqlite3_column_text (statement, 2)))
-                      if (!strcmp (mst->station, (char *)sqlite3_column_text (statement, 1)))
-                        if (!strcmp (mst->network, (char *)sqlite3_column_text (statement, 0)))
+                if (secid->pubversion == sqlite3_column_int (statement, 4))
+                  if (!strcmp (channel, (char *)sqlite3_column_text (statement, 3)))
+                    if (!strcmp (location, (char *)sqlite3_column_text (statement, 2)))
+                      if (!strcmp (station, (char *)sqlite3_column_text (statement, 1)))
+                        if (!strcmp (network, (char *)sqlite3_column_text (statement, 0)))
                         {
-                          hpupdated = ms_timestr2hptime ((char *)sqlite3_column_text (statement, 6));
+                          hpupdated = ms_timestr2nstime ((char *)sqlite3_column_text (statement, 6));
 
-                          if (hpupdated == HPTERROR)
+                          if (hpupdated == NSTERROR)
                           {
                             ms_log (1, "Warning: could not convert 'updated' time value: '%s'\n",
                                     sqlite3_column_text (statement, 6));
                           }
 
                           /* Convert to time_t with simple rounding */
-                          sd->updated = (double)MS_HPTIME2EPOCH (hpupdated) + 0.5;
+                          sd->updated = (double)MS_NSTIME2EPOCH (hpupdated) + 0.5;
                         }
             }
 
-            mst = mst->next;
+            secid = secid->next[0];
           }
         }
       }
@@ -1433,10 +1487,22 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
   }
 
   /* Loop through trace list, synchronizing with database */
-  mst = flp->mstg->traces;
-  while (mst)
+  secid = flp->mstl->traces.next[0];
+  while (secid)
   {
-    sd = (struct sectiondetails *)mst->prvtptr;
+    char secnetwork[11];
+    char secstation[11];
+    char seclocation[11];
+    char secchannel[11];
+
+    /* Parse NSLC components from source ID */
+    if (ms_sid2nslc_n (secid->sid, secnetwork, sizeof (secnetwork), secstation, sizeof (secstation),
+                       seclocation, sizeof (seclocation), secchannel, sizeof (secchannel)))
+    {
+      return -1;
+    }
+
+    sd = (struct sectiondetails *)secid->prvtptr;
 
     bytecount = sd->endoffset - sd->startoffset + 1;
 
@@ -1451,7 +1517,7 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
       while (tindex)
       {
         snprintf (tmpstring, sizeof (tmpstring), "%.6f=>%lld",
-                  (double)MS_HPTIME2EPOCH (tindex->time),
+                  (double)MS_NSTIME2EPOCH (tindex->time),
                   (long long int)tindex->byteoffset);
 
         if (AddToString (&indexstr, tmpstring, ",", 0, 8388608))
@@ -1481,7 +1547,7 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
 
         if (rv <= 0 || !timeindexstr)
         {
-          ms_log (2, "Cannot allocate memory for final time index string\n", flp->filename);
+          ms_log (2, "Cannot allocate memory for final time index string (%s)\n", flp->filename);
           return -1;
         }
 
@@ -1492,20 +1558,12 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
     /* Create the time spans and rates arrays for spans */
     if (sd->spans)
     {
-      MSTraceID *id;
-      MSTraceSeg *seg;
+      MS3TraceID *id;
+      MS3TraceSeg *seg;
       char *spansstr = NULL;
       char *ratesstr = NULL;
-      int ratemismatches = 0;
 
-      if (sd->spans->traces && sd->spans->numtraces != 1)
-      {
-        ms_log (2, "Span list contains more than 1 trace ID for %s.%s.%s.%s, something is seriously wrong!\n",
-                mst->network, mst->station, mst->location, mst->channel);
-        return -1;
-      }
-
-      id = sd->spans->traces;
+      id = sd->spans->traces.next[0];
       while (id)
       {
         /* Create the time spans array:
@@ -1515,8 +1573,8 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
         {
           /* Create number range value (in interval notation), rounding epoch times to microseconds */
           snprintf (tmpstring, sizeof (tmpstring), "[%.6f:%.6f]",
-                    (double)MS_HPTIME2EPOCH (seg->starttime),
-                    (double)MS_HPTIME2EPOCH (seg->endtime));
+                    (double)MS_NSTIME2EPOCH (seg->starttime),
+                    (double)MS_NSTIME2EPOCH (seg->endtime));
 
           if (AddToString (&spansstr, tmpstring, ",", 0, 8388608))
           {
@@ -1524,18 +1582,12 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
             return -1;
           }
 
-          /* Track if segment rate is in tolerance with trace/row rate */
-          if (!MS_ISRATETOLERABLE (seg->samprate, mst->samprate))
-          {
-            ratemismatches += 1;
-          }
-
           seg = seg->next;
         }
 
         /* Create the time rates array if there are rate mismatches:
            'rate1,rate2,rate3,...' */
-        if (ratemismatches > 0)
+        if (sd->nomsamprate_mismatch)
         {
           seg = id->first;
           while (seg)
@@ -1552,7 +1604,7 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
           }
         }
 
-        id = id->next;
+        id = id->next[0];
       }
 
       /* Add single quotes to timespans to make a string for the database */
@@ -1562,7 +1614,7 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
 
         if (rv <= 0 || !timespansstr)
         {
-          ms_log (2, "Cannot allocate memory for final time spans string\n", flp->filename);
+          ms_log (2, "Cannot allocate memory for final time spans string (%s)\n", flp->filename);
           return -1;
         }
 
@@ -1576,7 +1628,7 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
 
         if (rv <= 0 || !timeratesstr)
         {
-          ms_log (2, "Cannot allocate memory for final time rates string\n", flp->filename);
+          ms_log (2, "Cannot allocate memory for final time rates string (%s)\n", flp->filename);
           return -1;
         }
 
@@ -1593,32 +1645,32 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
       char scannedstr[50];
 
       /* Create time strings for SQLite time fields */
-      ms_hptime2isotimestr (sd->earliest, starttimestr, 1);
-      ms_hptime2isotimestr (sd->latest, endtimestr, 1);
-      ms_hptime2isotimestr (MS_EPOCH2HPTIME (flp->filemodtime), filemodtimestr, 0);
-      ms_hptime2isotimestr (MS_EPOCH2HPTIME (sd->updated), updatedstr, 0);
-      ms_hptime2isotimestr (MS_EPOCH2HPTIME (flp->scantime), scannedstr, 0);
+      ms_nstime2timestr_n (sd->earliest, starttimestr, sizeof (starttimestr), ISOMONTHDAY, NANO_MICRO_NONE);
+      ms_nstime2timestr_n (sd->latest, endtimestr, sizeof (endtimestr), ISOMONTHDAY, NANO_MICRO_NONE);
+      ms_nstime2timestr_n (MS_EPOCH2NSTIME (flp->filemodtime), filemodtimestr, sizeof (filemodtimestr), ISOMONTHDAY, NONE);
+      ms_nstime2timestr_n (MS_EPOCH2NSTIME (sd->updated), updatedstr, sizeof (updatedstr), ISOMONTHDAY, NONE);
+      ms_nstime2timestr_n (MS_EPOCH2NSTIME (flp->scantime), scannedstr, sizeof (scannedstr), ISOMONTHDAY, NONE);
 
       /* Insert new row */
       rv = SQLiteExec (dbconn, NULL, NULL, &errmsg,
                        "INSERT INTO %s "
-                       "(network,station,location,channel,quality,starttime,endtime,samplerate,"
+                       "(network,station,location,channel,version,starttime,endtime,samplerate,"
                        "filename,byteoffset,bytes,hash,"
                        "timeindex,timespans,timerates,format,"
                        "filemodtime,updated,scanned) "
                        "VALUES "
-                       "('%s','%s','%s','%s','%c','%s','%s',%.6g,"
+                       "('%s','%s','%s','%s',%d,'%s','%s',%.6g,"
                        "'%s',%lld,%lld,'%s',"
                        "%s,%s,%s,%s,"
                        "'%s','%s','%s')",
                        table,
-                       mst->network,
-                       mst->station,
-                       mst->location,
-                       mst->channel,
-                       mst->dataquality,
+                       secnetwork,
+                       secstation,
+                       seclocation,
+                       secchannel,
+                       secid->pubversion,
                        starttimestr, endtimestr,
-                       mst->samprate, flp->filename, sd->startoffset, bytecount, sd->digeststr,
+                       sd->nomsamprate, flp->filename, sd->startoffset, bytecount, sd->digeststr,
                        (timeindexstr) ? timeindexstr : "NULL",
                        (timespansstr) ? timespansstr : "NULL",
                        (timeratesstr) ? timeratesstr : "NULL",
@@ -1635,11 +1687,11 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
     /* Print trace line when verbose >=2 or when verbose and not sync'ing */
     if (verbose >= 2 || (verbose && nosync))
     {
-      ms_log (0, "%s|%s|%s|%s|%c|%lld|%lld|%.10g|%s|%lld|%lld|%s|%lld|%lld\n",
-              mst->network, mst->station, mst->location, mst->channel, mst->dataquality,
+      ms_log (0, "%s|%s|%s|%s|%d|%lld|%lld|%.10g|%s|%lld|%lld|%s|%lld|%lld\n",
+              secnetwork, secstation, seclocation, secchannel, secid->pubversion,
               (long long int)sd->earliest, (long long int)sd->latest,
-              mst->samprate, flp->filename,
-              sd->startoffset, bytecount, sd->digeststr,
+              sd->nomsamprate, flp->filename,
+              (long long int)sd->startoffset, (long long int)bytecount, sd->digeststr,
               (long long int)sd->updated, (long long int)flp->scantime);
       printf (" TINDEX: '%s'\n", (timeindexstr)?timeindexstr:"");
       printf (" TSPANS: '%s'\n", (timespansstr)?timespansstr:"");
@@ -1662,7 +1714,7 @@ SyncSQLiteFileSeries (sqlite3 *dbconn, struct filelink *flp)
       timeratesstr = NULL;
     }
 
-    mst = mst->next;
+    secid = secid->next[0];
   }
 
   /* End the transaction */
@@ -1757,10 +1809,277 @@ SQLitePrepare (sqlite3 *dbconn, sqlite3_stmt **statement, const char *format, ..
   return rv;
 } /* End of SQLitePrepare() */
 
+
 /***************************************************************************
- * Local_mst_printtracelist:
+ * OutputJSON():
  *
- * Print trace list summary information for the specified MSTraceGroup.
+ * Write index information to specified output file.  Can be '-' to
+ * write output to stdout.
+ *
+ * Returns 0 on success, and -1 on failure
+ ***************************************************************************/
+static int
+OutputJSON (const char *filename)
+{
+  FILE *fp = NULL;
+  struct filelink *flp = NULL;
+
+  struct sectiondetails *sd;
+  MS3TraceID *secid = NULL;
+  int64_t bytecount;
+  nstime_t earliest_ts = NSTUNSET;
+  nstime_t latest_ts = NSTUNSET;
+  char start_string[64];
+  char end_string[64];
+  char pathmod[64];
+  char updated[64];
+  char scanned[64];
+  char *formatstr;
+  int format = -1;
+
+  struct timeindex *tindex;
+
+  yyjson_mut_doc *rootdoc = NULL;
+  yyjson_mut_val *root = NULL;
+  yyjson_mut_val *pathkey = NULL;
+  yyjson_mut_val *pathobj = NULL;
+  yyjson_mut_val *content_arr = NULL;
+  yyjson_mut_val *content = NULL;
+
+  char *serialized = NULL;
+
+  if (!filename)
+    return -1;
+
+  /* Open output, using stdout for "-" and creating file if not existing */
+  if (!strcmp (filename, "-"))
+  {
+    fp = stdout;
+  }
+  else if (!(fp = fopen (filename, "wb")))
+  {
+    ms_log (2, "Cannot open JSON output file %s: %s\n", filename, strerror (errno));
+    return -1;
+  }
+
+  if (verbose)
+  {
+    ms_log (1, "Opened JSON output file %s\n", filename);
+  }
+
+  /* Init root container */
+  if ((rootdoc = yyjson_mut_doc_new (NULL)) == NULL ||
+      (root = yyjson_mut_obj (rootdoc)) == NULL)
+  {
+    ms_log (2, "Cannot create JSON document\n");
+    return -1;
+  }
+
+  /* Set the document's root value. */
+  yyjson_mut_doc_set_root (rootdoc, root);
+
+  /* Create JSON representation of trace listing */
+  flp = filelist;
+  while (flp)
+  {
+    /* Add root key and object for path entry */
+    pathkey = yyjson_mut_strcpy (rootdoc, flp->filename);
+    pathobj = yyjson_mut_obj (rootdoc);
+    yyjson_mut_obj_add (root, pathkey, pathobj);
+
+    content_arr = yyjson_mut_arr (rootdoc);
+
+    /* Generate content entries */
+    secid = flp->mstl->traces.next[0];
+    while (secid)
+    {
+      sd = (struct sectiondetails *)secid->prvtptr;
+
+      bytecount = sd->endoffset - sd->startoffset + 1;
+
+      /* Track format version: all one version, a mixed, or unknonwn */
+      if (format == -1)
+      {
+        format = sd->format;
+      }
+      else if (format != sd->format)
+      {
+        format = 0; /* Mixed or unknown */
+      }
+
+      /* Track earliest and latest times at path level */
+      if (earliest_ts == NSTUNSET || sd->earliest < earliest_ts)
+        earliest_ts = sd->earliest;
+
+      if (latest_ts == NSTUNSET || sd->latest > latest_ts)
+        latest_ts = sd->latest;
+
+      /* Create and populate content array object entry */
+      content = yyjson_mut_obj (rootdoc);
+
+      yyjson_mut_ptr_add (content, "/source_id", yyjson_mut_strcpy (rootdoc, secid->sid), rootdoc);
+
+      /* Create start and end and other time strings */
+      ms_nstime2timestr_n (sd->earliest, start_string, sizeof (start_string), ISOMONTHDAY_Z, NANO_MICRO);
+      ms_nstime2timestr_n (sd->latest, end_string, sizeof (end_string), ISOMONTHDAY_Z, NANO_MICRO);
+      ms_nstime2timestr_n (MS_EPOCH2NSTIME (sd->updated), updated, sizeof (updated), ISOMONTHDAY_Z, NONE);
+
+      yyjson_mut_ptr_add (content, "/start_string", yyjson_mut_strcpy (rootdoc, start_string), rootdoc);
+      yyjson_mut_ptr_add (content, "/end_string", yyjson_mut_strcpy (rootdoc, end_string), rootdoc);
+      yyjson_mut_ptr_add (content, "/start", yyjson_mut_sint (rootdoc, sd->earliest), rootdoc);
+      yyjson_mut_ptr_add (content, "/end", yyjson_mut_sint (rootdoc, sd->latest), rootdoc);
+      yyjson_mut_ptr_add (content, "/updated", yyjson_mut_strcpy (rootdoc, updated), rootdoc);
+
+      yyjson_mut_ptr_add (content, "/publication_version", yyjson_mut_int (rootdoc, secid->pubversion), rootdoc);
+      yyjson_mut_ptr_add (content, "/byte_offset", yyjson_mut_sint (rootdoc, sd->startoffset), rootdoc);
+      yyjson_mut_ptr_add (content, "/byte_count", yyjson_mut_sint (rootdoc, bytecount), rootdoc);
+
+      yyjson_mut_ptr_add (content, "/md5", yyjson_mut_strcpy (rootdoc, sd->digeststr), rootdoc);
+      yyjson_mut_ptr_add (content, "/time_ordered_records", yyjson_mut_bool (rootdoc, sd->timeorderrecords), rootdoc);
+
+      /* If time index includes the earliest data first create the time index array:
+       * 'time1=>offset1,time2=>offset2,time3=>offset3,...'
+       * Otherwise it will not represent the entire time range. */
+      tindex = sd->tindex;
+      if (tindex && tindex->time == sd->earliest)
+      {
+        yyjson_mut_val *obj;
+
+        yyjson_mut_ptr_add (content, "/ts_time_byteoffset", yyjson_mut_arr (rootdoc), rootdoc);
+
+        while (tindex)
+        {
+          obj = yyjson_mut_obj (rootdoc);
+
+          yyjson_mut_ptr_add (obj, "/timestamp", yyjson_mut_sint (rootdoc, tindex->time), rootdoc);
+          yyjson_mut_ptr_add (obj, "/offset", yyjson_mut_sint (rootdoc, tindex->byteoffset), rootdoc);
+
+          yyjson_mut_ptr_add (content, "/ts_time_byteoffset/-", obj, rootdoc);
+
+          tindex = tindex->next;
+        }
+      }
+
+      /* Create the time spans and rates arrays for spans */
+      if (sd->spans)
+      {
+        MS3TraceID *id;
+        MS3TraceSeg *seg;
+        yyjson_mut_val *obj;
+
+        yyjson_mut_ptr_add (content, "/ts_timespans", yyjson_mut_arr (rootdoc), rootdoc);
+
+        /* Create the time span entries */
+        id = sd->spans->traces.next[0];
+        while (id)
+        {
+          seg = id->first;
+          while (seg)
+          {
+            obj = yyjson_mut_obj (rootdoc);
+
+            yyjson_mut_ptr_add (obj, "/start", yyjson_mut_sint (rootdoc, seg->starttime), rootdoc);
+            yyjson_mut_ptr_add (obj, "/end", yyjson_mut_sint (rootdoc, seg->endtime), rootdoc);
+            yyjson_mut_ptr_add (obj, "/sample_rate", yyjson_mut_real (rootdoc, seg->samprate), rootdoc);
+
+            yyjson_mut_ptr_add (content, "/ts_timespans/-", obj, rootdoc);
+
+            seg = seg->next;
+          }
+
+          id = id->next[0];
+        }
+      }  /* End if (sd->spans) */
+
+      yyjson_mut_arr_append (content_arr, content);
+
+      secid = secid->next[0];
+    } /* End of section ID loop */
+
+    /* Set path-level entries */
+    if (format == 2)
+      formatstr = "application/vnd.fdsn.mseed;version=2";
+    else if (format == 3)
+      formatstr = "application/vnd.fdsn.mseed;version=3";
+    else
+      formatstr = "application/vnd.fdsn.mseed";
+
+    yyjson_mut_ptr_add (pathobj, "/content_type", yyjson_mut_strcpy (rootdoc, formatstr), rootdoc);
+    yyjson_mut_ptr_add (pathobj, "/sha256", yyjson_mut_strcpy (rootdoc, flp->sha256str), rootdoc);
+
+    if (flp->filemodtime)
+    {
+      ms_nstime2timestr_n (MS_EPOCH2NSTIME (flp->filemodtime), pathmod, sizeof (pathmod), ISOMONTHDAY_Z, NONE);
+      yyjson_mut_ptr_add (pathobj, "/path_modtime", yyjson_mut_strcpy (rootdoc, pathmod), rootdoc);
+    }
+
+    ms_nstime2timestr_n (MS_EPOCH2NSTIME (flp->scantime), scanned, sizeof (scanned), ISOMONTHDAY_Z, NONE);
+    yyjson_mut_ptr_add (pathobj, "/path_indextime", yyjson_mut_strcpy (rootdoc, scanned), rootdoc);
+
+    ms_nstime2timestr_n (earliest_ts, start_string, sizeof (start_string), ISOMONTHDAY_Z, NANO_MICRO);
+    ms_nstime2timestr_n (latest_ts, end_string, sizeof (end_string), ISOMONTHDAY_Z, NANO_MICRO);
+
+    yyjson_mut_ptr_add (pathobj, "/start_string", yyjson_mut_strcpy (rootdoc, start_string), rootdoc);
+    yyjson_mut_ptr_add (pathobj, "/end_string", yyjson_mut_strcpy (rootdoc, end_string), rootdoc);
+    yyjson_mut_ptr_add (pathobj, "/start", yyjson_mut_sint (rootdoc, earliest_ts), rootdoc);
+    yyjson_mut_ptr_add (pathobj, "/end", yyjson_mut_sint (rootdoc, latest_ts), rootdoc);
+
+    /* Add content object to content array */
+    yyjson_mut_ptr_add (pathobj, "/content", content_arr, rootdoc);
+
+    flp = flp->next;
+  } /* End of looping over file list for synchronization */
+
+  if (rootdoc)
+  {
+    yyjson_write_flag flg = (verbose > 0) ? YYJSON_WRITE_PRETTY_TWO_SPACES : YYJSON_WRITE_NOFLAG;
+    yyjson_write_err err;
+    size_t serialsize = 0;
+
+  /* Limit float point values to single precision to avoid unrealistically
+   * high precision values in the output. */
+  flg |= YYJSON_WRITE_FP_TO_FLOAT;
+
+    /* Serialize JSON to string, pretty if verbose */
+    serialized = yyjson_mut_write_opts (rootdoc, flg, NULL, &serialsize, &err);
+
+    if (serialized == NULL)
+    {
+      ms_log (2, "Cannot serialize JSON to string: %s\n",
+              (err.msg) ? err.msg : "Unknown error");
+    }
+    else
+    {
+      /* Write JSON to output file */
+      if ((fwrite (serialized, serialsize, 1, fp)) != 1)
+      {
+        ms_log (2, "Error writing JSON %s\n", filename);
+      }
+
+      /* Print pretty JSON to console */
+      if (verbose)
+        printf ("%s\n", serialized);
+    }
+  }
+
+  yyjson_mut_doc_free (rootdoc);
+
+  if (fp)
+  {
+    if (verbose >= 2)
+      ms_log (1, "Closing JSON output file %s\n", filename);
+
+    fclose (fp);
+  }
+
+  return (rootdoc) ? 0 : -1;
+} /* End of OutputJSON() */
+
+
+/***************************************************************************
+ * local_mstl_printtracelist:
+ *
+ * Print trace list summary information for the specified MSTraceList.
  *
  * The timeformat flag can either be:
  * 0 : SEED time format (year, day-of-year, hour, min, sec)
@@ -1768,55 +2087,53 @@ SQLitePrepare (sqlite3 *dbconn, sqlite3_stmt **statement, const char *format, ..
  * 2 : Epoch time, seconds since the epoch
  ***************************************************************************/
 void
-Local_mst_printtracelist (MSTraceGroup *mstg, flag timeformat)
+local_mstl_printtracelist (MS3TraceList *mstl, flag timeformat)
 {
   struct sectiondetails *sd;
-  MSTrace *mst = 0;
-  char srcname[50];
+  MS3TraceID *secid = 0;
+  MS3TraceSeg *seg = 0;
   char stime[30];
   char etime[30];
 
-  if (!mstg)
+  if (!mstl)
   {
     return;
   }
 
-  mst = mstg->traces;
-
   /* Print out header */
-  ms_log (0, "   Source                Earliest sample          Latest sample          Hz\n");
+  ms_log (0, "   Source                    Earliest sample            Latest sample        Hz\n");
 
-  while (mst)
+  secid = mstl->traces.next[0];
+  while (secid)
   {
-    mst_srcname (mst, srcname, 1);
-    sd = (struct sectiondetails *)mst->prvtptr;
+    sd = (struct sectiondetails *)secid->prvtptr;
 
     /* Create formatted time strings */
     if (timeformat == 2)
     {
-      snprintf (stime, sizeof (stime), "%.6f", (double)MS_HPTIME2EPOCH (sd->earliest));
-      snprintf (etime, sizeof (etime), "%.6f", (double)MS_HPTIME2EPOCH (sd->latest));
+      snprintf (stime, sizeof (stime), "%.6f", (double)MS_NSTIME2EPOCH (sd->earliest));
+      snprintf (etime, sizeof (etime), "%.6f", (double)MS_NSTIME2EPOCH (sd->latest));
     }
     else if (timeformat == 1)
     {
-      if (ms_hptime2isotimestr (sd->earliest, stime, 1) == NULL)
-        ms_log (2, "Cannot convert earliest time for %s\n", srcname);
+      if (ms_nstime2timestr_n (sd->earliest, stime, sizeof (stime), ISOMONTHDAY, NANO_MICRO_NONE) == NULL)
+        ms_log (2, "Cannot convert earliest time for %s\n", secid->sid);
 
-      if (ms_hptime2isotimestr (sd->latest, etime, 1) == NULL)
-        ms_log (2, "Cannot convert latest time for %s\n", srcname);
+      if (ms_nstime2timestr_n (sd->latest, etime, sizeof (etime), ISOMONTHDAY, NANO_MICRO_NONE) == NULL)
+        ms_log (2, "Cannot convert latest time for %s\n", secid->sid);
     }
     else
     {
-      if (ms_hptime2seedtimestr (sd->earliest, stime, 1) == NULL)
-        ms_log (2, "Cannot convert earliest time for %s\n", srcname);
+      if (ms_nstime2timestr_n (sd->earliest, stime, sizeof (stime), SEEDORDINAL, NANO_MICRO_NONE) == NULL)
+        ms_log (2, "Cannot convert earliest time for %s\n", secid->sid);
 
-      if (ms_hptime2seedtimestr (sd->latest, etime, 1) == NULL)
-        ms_log (2, "Cannot convert latest time for %s\n", srcname);
+      if (ms_nstime2timestr_n (sd->latest, etime, sizeof (etime), SEEDORDINAL, NANO_MICRO_NONE) == NULL)
+        ms_log (2, "Cannot convert latest time for %s\n", secid->sid);
     }
 
     /* Print trace info */
-    ms_log (0, "%-17s %-24s %-24s  %-3.3g\n",
-            srcname, stime, etime, mst->samprate);
+    ms_log (0, "%-21s %-26s %-26s  %-3.3g\n",
+            secid->sid, stime, etime, sd->nomsamprate);
 
     if (sd->tindex && verbose >= 3)
     {
@@ -1825,10 +2142,10 @@ Local_mst_printtracelist (MSTraceGroup *mstg, flag timeformat)
       ms_log (0, "Time index:\n");
       while (tindex)
       {
-        snprintf (stime, sizeof (stime), "%.6f", (double)MS_HPTIME2EPOCH (tindex->time));
+        snprintf (stime, sizeof (stime), "%.6f", (double)MS_NSTIME2EPOCH (tindex->time));
 
-        if (ms_hptime2isotimestr (tindex->time, etime, 1) == NULL)
-          ms_log (2, "Cannot convert index time for %s\n", srcname);
+        if (ms_nstime2timestr_n (tindex->time, etime, sizeof (etime), ISOMONTHDAY, NANO_MICRO_NONE) == NULL)
+          ms_log (2, "Cannot convert index time for %s\n", secid->sid);
 
         ms_log (0, "  %s (%s) - %lld\n", stime, etime, (long long int)tindex->byteoffset);
 
@@ -1838,37 +2155,26 @@ Local_mst_printtracelist (MSTraceGroup *mstg, flag timeformat)
 
     if (sd->spans && verbose >= 3)
     {
-      MSTraceID *id = 0;
-      MSTraceSeg *seg = 0;
+      ms_log (0, "Span list:\n");
 
-      if (sd->spans->traces && sd->spans->numtraces != 1)
-        ms_log (2, "Span list contains more than 1 trace ID, something is seriously wrong!\n");
-
-      id = sd->spans->traces;
-      while (id)
+      seg = sd->spans->traces.next[0]->first;
+      while (seg)
       {
-        ms_log (0, "Span list:\n");
+        if (ms_nstime2timestr_n (seg->starttime, stime, sizeof (stime), ISOMONTHDAY, NANO_MICRO_NONE) == NULL)
+          ms_log (2, "Cannot convert span start time for %s\n", secid->sid);
 
-        seg = id->first;
-        while (seg)
-        {
-          if (ms_hptime2isotimestr (seg->starttime, stime, 1) == NULL)
-            ms_log (2, "Cannot convert span start time for %s\n", id->srcname);
+        if (ms_nstime2timestr_n (seg->endtime, etime, sizeof (etime), ISOMONTHDAY, NANO_MICRO_NONE) == NULL)
+          ms_log (2, "Cannot convert span end time for %s\n", secid->sid);
 
-          if (ms_hptime2isotimestr (seg->endtime, etime, 1) == NULL)
-            ms_log (2, "Cannot convert span end time for %s\n", id->srcname);
+        ms_log (0, "  %s - %s\n", stime, etime);
 
-          ms_log (0, "  %s - %s\n", stime, etime);
-
-          seg = seg->next;
-        }
-        id = id->next;
+        seg = seg->next;
       }
     }
 
-    mst = mst->next;
+    secid = secid->next[0];
   }
-} /* End of Local_mst_printtracelist() */
+} /* End of local_mst_printtracelist() */
 
 /***************************************************************************
  * ProcessParam():
@@ -1899,6 +2205,10 @@ ProcessParam (int argcount, char **argvec)
     {
       verbose += strspn (&argvec[optind][1], "v");
     }
+    else if (strncmp (argvec[optind], "-snd", 4) == 0)
+    {
+      skipnotdata = 1;
+    }
     else if (strncmp (argvec[optind], "-ns", 3) == 0)
     {
       nosync = 1;
@@ -1914,10 +2224,16 @@ ProcessParam (int argcount, char **argvec)
     else if (strcmp (argvec[optind], "-tt") == 0)
     {
       timetol = strtod (GetOptValue (argcount, argvec, optind++), NULL);
+      tolerance.time = timetol_callback;
     }
     else if (strcmp (argvec[optind], "-rt") == 0)
     {
       sampratetol = strtod (GetOptValue (argcount, argvec, optind++), NULL);
+      tolerance.samprate = samprate_callback;
+    }
+    else if (strcmp (argvec[optind], "-si") == 0)
+    {
+      subindex = strtol (GetOptValue (argcount, argvec, optind++), NULL, 10);
     }
     else if (strncmp (argvec[optind], "-table", 6) == 0)
     {
@@ -1925,7 +2241,7 @@ ProcessParam (int argcount, char **argvec)
     }
     else if (strncmp (argvec[optind], "-pghost", 7) == 0)
     {
-#ifndef WITHOUTPOSTGRESQL
+#ifdef WITHPOSTGRESQL
       pghost = strdup (GetOptValue (argcount, argvec, optind++));
 #else
       ms_log(2, "%s was not compiled with Postgres support\n", PACKAGE);
@@ -1934,6 +2250,10 @@ ProcessParam (int argcount, char **argvec)
     else if (strcmp (argvec[optind], "-sqlite") == 0)
     {
       sqlitefile = strdup (GetOptValue (argcount, argvec, optind++));
+    }
+    else if (strcmp (argvec[optind], "-json") == 0)
+    {
+      jsonfile = strdup (GetOptValue (argcount, argvec, optind++));
     }
     else if (strncmp (argvec[optind], "-dbport", 7) == 0)
     {
@@ -1992,7 +2312,7 @@ ProcessParam (int argcount, char **argvec)
   }
 
   /* Make sure input files were specified */
-  if (filelist == 0)
+  if (!filelist)
   {
     ms_log (2, "No input files were specified\n\n");
     ms_log (1, "%s version %s\n\n", PACKAGE, VERSION);
@@ -2001,9 +2321,9 @@ ProcessParam (int argcount, char **argvec)
   }
 
   /* Make sure table was specified if database was specified */
-  if (!nosync && !(pghost || sqlitefile))
+  if (!nosync && !(pghost || sqlitefile || jsonfile))
   {
-    ms_log (2, "No database was specified\n\n");
+    ms_log (2, "No output was specified\n\n");
     ms_log (1, "%s version %s\n\n", PACKAGE, VERSION);
     ms_log (1, "Try %s -h for usage\n", PACKAGE);
     exit (1);
@@ -2038,8 +2358,8 @@ GetOptValue (int argcount, char **argvec, int argopt)
     return 0;
   }
 
-  /* Special case of '-o -' usage */
-  if ((argopt + 1) < argcount && strcmp (argvec[argopt], "-o") == 0)
+  /* Special case of '-json -' usage */
+  if ((argopt + 1) < argcount && strcmp (argvec[argopt], "-json") == 0)
     if (strcmp (argvec[argopt + 1], "-") == 0)
       return argvec[argopt + 1];
 
@@ -2081,11 +2401,15 @@ AddFile (char *filename)
     return -1;
   }
 
-  newlp->mstg = NULL;
+  newlp->mstl = NULL;
+  newlp->earliest = NSTERROR;
+  newlp->latest = NSTERROR;
+  sha256_init (&newlp->sha256state);
+  newlp->localpath = 0;
   newlp->next = NULL;
 
   /* Add new file to the end of the list */
-  if (filelisttail == 0)
+  if (!filelisttail)
   {
     filelist = newlp;
     filelisttail = newlp;
@@ -2175,6 +2499,17 @@ ResolveFilePaths (void)
   filelp = filelist;
   while (filelp)
   {
+    /* Skip stdin, http:, https:, file:, ftp: */
+    if (strcmp (filelp->filename, "-") == 0 ||
+        strncasecmp (filelp->filename, "http:", 5) == 0 ||
+        strncasecmp (filelp->filename, "https:", 6) == 0 ||
+        strncasecmp (filelp->filename, "file:", 5) == 0 ||
+        strncasecmp (filelp->filename, "ftp:", 4) == 0)
+    {
+      filelp = filelp->next;
+      continue;
+    }
+
     if (realpath (filelp->filename, abspath))
     {
       free (filelp->filename);
@@ -2192,6 +2527,7 @@ ResolveFilePaths (void)
       return -1;
     }
 
+    filelp->localpath = 1;
     filelp = filelp->next;
   }
 
@@ -2277,27 +2613,30 @@ AddToString (char **string, char *add, char *delim, int where, int maxlen)
 static void
 Usage (void)
 {
-  fprintf (stderr, "%s - Synchronize Mini-SEED to database schema version: %s\n\n", PACKAGE, VERSION);
+  fprintf (stderr, "%s - Synchronize miniSEED to database schema version: %s\n\n", PACKAGE, VERSION);
   fprintf (stderr, "Usage: %s [options] file1 [file2] [file3] ...\n\n", PACKAGE);
   fprintf (stderr,
            " ## General options ##\n"
            " -V             Report program version\n"
            " -h             Show this usage message\n"
            " -v             Be more verbose, multiple flags can be used\n"
+           " -snd           Skip non-miniSEED data\n"
            " -ns            No sync, perform data parsing but do not connect to database\n"
            "\n"
            " -noup          No updates, do not search for and replace index rows\n"
            " -kp            Keep specified paths, by default absolute paths are stored\n"
            " -tt secs       Specify a time tolerance for continuous traces\n"
            " -rt diff       Specify a sample rate tolerance for continuous traces\n"
+           " -si secs       Specify a sub-indexing interval, currently: %d\n"
            "\n"
-#ifndef WITHOUTPOSTGRESQL
+#ifdef WITHPOSTGRESQL
            "Either the -pghost or -sqlite argument is required\n"
            " -pghost  host  Specify Postgres database host, e.g. timeseriesdb\n"
 #else
            "The -sqlite argument is required\n"
 #endif
            " -sqlite  file  Specify SQLite database file, e.g. timeseries.sqlite\n"
+           " -json    file  Specify JSON output file, e.g. timeseries.json\n"
            "\n"
            " -table   table Specify database table name, currently: %s\n"
            " -dbport  port  Specify database port, currently: %s\n"
@@ -2308,7 +2647,7 @@ Usage (void)
            " -TRACE         Enable Postgres libpq tracing facility and direct output to stderr\n"
            " -sqlitebusyto msec   Set the SQLite busy timeout in milliseconds, currently: %lu\n"
            "\n"
-           " files          File(s) of Mini-SEED records, list files prefixed with '@'\n"
+           " files          File(s) of miniSEED records, list files prefixed with '@'\n"
            "\n",
-           table, dbport, dbname, dbuser, sqlitebusyto);
+           subindex, table, dbport, dbname, dbuser, sqlitebusyto);
 } /* End of Usage() */
